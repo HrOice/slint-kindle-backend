@@ -21,6 +21,9 @@ use crate::{OnWakeCallback, WakeSchedule};
 // faster, so quicker wakes would just waste battery.
 const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 
+/// 帧号：`KINDLE_FB_DEBUG=1` 时每帧打一行（排查"翻页闪两次/闪一下再画"用）。
+static FRAME: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) struct KindlePlatform {
     pub(crate) window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -130,9 +133,23 @@ impl Platform for KindlePlatform {
         let mut frame_buffer = Framebuffer::open()
             .map_err(|e| PlatformError::Other(format!("failed to open /dev/fb0: {e}")))?;
 
-        let mut touch_input = TouchInput::open(frame_buffer.width, frame_buffer.height)
-            .map_err(|e| PlatformError::Other(format!("failed to open touch input: {e}")))?;
+        // 触摸打不开不该是致命错误：真机上事件节点可能还没建好（启动竞态）、
+        // 或者被别的进程占了。宁可"能看不能点"，也别整块白屏退出。
+        let (mut touch_input, mut touch_alive) =
+            match TouchInput::open(frame_buffer.width, frame_buffer.height) {
+                Ok(t) => (t, true),
+                Err(e) => {
+                    log::warn!("failed to open touch input: {e}；继续运行，但没有触摸输入");
+                    (TouchInput::none(), false)
+                }
+            };
 
+        // 面板几何打一行日志：非 1072×1448 的设备上，我们的界面（按 PW3 的
+        // 1072×1448 绝对坐标画的）会被裁/留白，这行是判断依据。
+        eprintln!(
+            "[fb] 面板 {}×{}（界面按 1072×1448 设计）",
+            frame_buffer.width, frame_buffer.height
+        );
         frame_buffer.fill(0xff);
         frame_buffer.refresh_full();
 
@@ -161,6 +178,8 @@ impl Platform for KindlePlatform {
         // if a schedule is configured.
         let wakealarm = find_wakealarm().ok();
         let mut last_interaction = Instant::now();
+        // 触摸 fd 可能在运行中消失（模拟器里的注入器退出）；置 false 后不再 poll 它。
+
 
         loop {
             // A suspend cycle restarts the loop with a fresh stay-awake window.
@@ -182,10 +201,13 @@ impl Platform for KindlePlatform {
 
             // [0] - touch events file descriptor
             // [1] - wakeup pipe for userland application threads
+            // 注意：这个数组每轮都会重建，所以"摘掉触摸 fd"不能只改本轮——
+            // 必须靠 `touch_alive` 记住状态，否则会每轮重复进错误分支刷日志
+            // （实测刷了 3000+ 行、把 /var 的 64MB tmpfs 写满）。
             let mut file_descriptors = [
                 libc::pollfd {
-                    fd: touch_input.fd(),
-                    events: libc::POLLIN,
+                    fd: if touch_alive { touch_input.fd() } else { -1 },
+                    events: if touch_alive { libc::POLLIN } else { 0 },
                     revents: 0,
                 },
                 libc::pollfd {
@@ -213,12 +235,25 @@ impl Platform for KindlePlatform {
                 return Err(PlatformError::Other(format!("poll failed: {err}")));
             }
 
-            // Bail if either file descriptor has died to avoid waiting forever on input
             let err_bits = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
-            if (file_descriptors[0].revents | file_descriptors[1].revents) & err_bits != 0 {
+            // 触摸设备消失（uinput 注入器退出、或热插拔）不该把整个 app 带走：
+            // 把死掉的 fd 从 poll 集合里摘掉，只保留 wakeup 管道继续跑。
+            // 真机上触摸节点不会消失，但在模拟器里注入器一退出就 HUP，
+            // 之前这里直接 Err → 进程退出，看起来像"app 自己崩了"。
+            if file_descriptors[0].revents & err_bits != 0 {
+                log::warn!(
+                    "touch fd died (revents={:#x})，摘掉它继续运行（不再有触摸输入）",
+                    file_descriptors[0].revents
+                );
+                file_descriptors[0].fd = -1;
+                file_descriptors[0].events = 0;
+                file_descriptors[0].revents = 0;
+                touch_alive = false;
+            }
+            if file_descriptors[1].revents & err_bits != 0 {
                 return Err(PlatformError::Other(format!(
-                    "poll: input fd died (touch revents={:#x}, wakeup revents={:#x})",
-                    file_descriptors[0].revents, file_descriptors[1].revents
+                    "poll: wakeup fd died (revents={:#x})",
+                    file_descriptors[1].revents
                 )));
             }
 
@@ -244,11 +279,13 @@ impl Platform for KindlePlatform {
 
             // Touch activity counts as user interaction, so it resets the
             // suspend countdown
-            if file_descriptors[0].revents & libc::POLLIN != 0 {
+            if touch_alive && file_descriptors[0].revents & libc::POLLIN != 0 {
                 last_interaction = Instant::now();
             }
 
-            touch_input.poll(&self.window, applied_rotation);
+            if touch_alive {
+                touch_input.poll(&self.window, applied_rotation);
+            }
             slint::platform::update_timers_and_animations();
 
             let black_and_white = self.black_and_white.load(Ordering::Relaxed);
@@ -295,8 +332,21 @@ impl Platform for KindlePlatform {
                 }
 
                 // A rotation change rewrites every pixel so we refresh the whole panel
-                // so no ghost of the old orientation survives.
-                if rotation_changed {
+                // so no ghost of the old orientation survives. 同理，"每 N 页整屏
+                // 刷一次"的策略也是**画完这一帧**再整屏刷（`request_full_refresh`）。
+                let full = crate::take_full_refresh_request();
+                if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
+                    eprintln!(
+                        "[fb] render#{} dirty=({},{} {}x{}) {}",
+                        FRAME.fetch_add(1, Ordering::Relaxed) + 1,
+                        x0,
+                        y0,
+                        w,
+                        h,
+                        if full { "FULL(GC16)" } else { "partial" }
+                    );
+                }
+                if rotation_changed || full {
                     frame_buffer.refresh_full();
                 } else {
                     frame_buffer.refresh_region(origin, size);

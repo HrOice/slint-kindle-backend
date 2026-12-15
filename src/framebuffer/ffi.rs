@@ -197,6 +197,8 @@ pub(super) struct UpdateMarkerData {
 }
 
 pub(super) const WAVEFORM_MODE_GC16: u32 = 2; // Full 16-level grayscale refresh (slow, high quality)
+/// 16 级灰度、**不闪**（GL16）。翻页那种"画面换了但不想黑白闪一下"用这个。
+pub(super) const WAVEFORM_MODE_GL16: u32 = 3;
 pub(super) const WAVEFORM_MODE_AUTO: u32 = 257; // Let the driver pick the best waveform
 pub(super) const UPDATE_MODE_PARTIAL: u32 = 0; // Only redraw the dirty region
 pub(super) const UPDATE_MODE_FULL: u32 = 1; // Flash the whole screen (clears ghosting)

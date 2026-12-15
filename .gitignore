@@ -20,3 +20,9 @@ Thumbs.db
 
 # Log files pulled from the device for analysis
 /*.log
+
+# Generated display previews from examples/tests
+/screen.png
+/screen_thumb.png
+/screen_visible.png
+/screen.raw

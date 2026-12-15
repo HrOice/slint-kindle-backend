@@ -74,16 +74,62 @@ pub(crate) struct TouchInput {
     max_x: f32,
     /// Maximum raw Y value reported by the touch controller (from EVIOCGABS).
     max_y: f32,
+    /// 按下点（逻辑坐标），用于判断这次是点击还是滑动。
+    press_x: f32,
+    press_y: f32,
+    /// 本次按压是否已经被判定成滑动手势（判定后不再发 Released）。
+    swipe: Option<crate::Swipe>,
+}
+
+/// 触摸是否被禁用（锁屏时置 false）。全局开关，锁屏/解锁各翻一次。
+static TOUCH_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_enabled(on: bool) {
+    TOUCH_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn touch_enabled() -> bool {
+    TOUCH_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 位移超过这个值就算"滑动"，而不是点击。
+const SWIPE_THRESHOLD: f32 = 140.0;
+
+/// 判手势：横竖哪个方向位移大就是哪个方向，阈值 140px。
+///
+/// 只认单向的主要原因不是"看不清"，而是**不能把点击误判成滑动**：
+/// 墨水屏上手指按下常常带十几像素的抖动，阈值太小会到处翻页。
+pub(crate) fn classify_gesture(dx: f32, dy: f32, x: f32, y: f32) -> Option<crate::Swipe> {
+    if dx.abs() < SWIPE_THRESHOLD && dy.abs() < SWIPE_THRESHOLD {
+        return None;
+    }
+    let horizontal = dx.abs() >= dy.abs();
+    Some(crate::Swipe {
+        dx: dx as i32,
+        dy: dy as i32,
+        x: x as i32,
+        y: y as i32,
+        horizontal,
+    })
 }
 
 impl TouchInput {
     pub(crate) fn open(screen_width: u32, screen_height: u32) -> std::io::Result<Self> {
-        let path = Self::find_touch_device().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no touch input device found (looked for ABS_MT_POSITION_X in /dev/input/event*)",
-            )
-        })?;
+        // An explicit device wins, so a uinput test device can stand in for
+        // the panel's controller (e.g. when verifying gestures in an emulator).
+        let path = match std::env::var("KINDLE_TOUCH_DEVICE") {
+            Ok(p) if !p.is_empty() => {
+                log::info!("using touch device from KINDLE_TOUCH_DEVICE: {p}");
+                p
+            }
+            _ => Self::find_touch_device().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no touch input device found (looked for ABS_MT_POSITION_X in /dev/input/event*)",
+                )
+            })?,
+        };
         let c_path = std::ffi::CString::new(path).unwrap();
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         if fd < 0 {
@@ -91,11 +137,17 @@ impl TouchInput {
         }
 
         // Exclusively grab the device so X/framework doesn't consume our events.
+        //
+        // 抢不到也不要致命退出：模拟器/某些真机上框架（lab126_gui、powerd）
+        // 会先抓住设备，此时我们仍然能读到事件（只是框架也会收到一份）。
+        // 之前这里直接 return Err，导致"新虚拟机上界面一片空白"——实际是
+        // 进程在 open 触摸这一步就退出了。
         let ret = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
         if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            return Err(err);
+            log::warn!(
+                "could not grab touch device ({})，继续只读监听（事件可能被框架同时消费）",
+                std::io::Error::last_os_error()
+            );
         }
 
         // Query the axis ranges from the device so we scale correctly. On
@@ -127,6 +179,9 @@ impl TouchInput {
             rotation: 0,
             max_x,
             max_y,
+            press_x: 0.0,
+            press_y: 0.0,
+            swipe: None,
         })
     }
 
@@ -173,6 +228,27 @@ impl TouchInput {
     }
 
     /// Raw fd of the touch device, for use with `poll(2)` in the event loop.
+    /// 没有可用触摸设备时的占位实现：`fd()` 是 -1，调用方（poll）用
+    /// `touch_alive == false` 跳过它，界面照样画，只是点不动。
+    pub(crate) fn none() -> Self {
+        Self {
+            file_descriptor: -1,
+            active_slot: 0,
+            tracked_slot: None,
+            x: 0.0,
+            y: 0.0,
+            pressed: false,
+            screen_width: 0.0,
+            screen_height: 0.0,
+            rotation: 0,
+            max_x: 0.0,
+            max_y: 0.0,
+            press_x: 0.0,
+            press_y: 0.0,
+            swipe: None,
+        }
+    }
+
     pub(crate) fn fd(&self) -> libc::c_int {
         self.file_descriptor
     }
@@ -180,6 +256,17 @@ impl TouchInput {
     /// Read any waiting touch events and forward them to the window as pointer events.
     pub(crate) fn poll(&mut self, window: &MinimalSoftwareWindow, rotation: u32) {
         self.rotation = rotation;
+        // 锁屏：事件照样从 fd 里读走（不然内核缓冲堆满就再也收不到按键
+        // 之外的任何东西），但一个都不交给 Slint。
+        if !touch_enabled() {
+            if self.pressed {
+                self.pressed = false;
+                self.swipe = None;
+                window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+            while self.read_event().is_some() {}
+            return;
+        }
         while let Some(event) = self.read_event() {
             match (event.kind, event.code) {
                 (EVENT_ABSOLUTE_AXIS, TOUCH_SLOT) => {
@@ -234,10 +321,20 @@ impl TouchInput {
             return;
         }
         self.pressed = false;
-        let _ = window.dispatch_event_with_result(WindowEvent::PointerReleased {
-            position: self.logical_position(),
-            button: PointerEventButton::Left,
-        });
+        match self.swipe.take() {
+            // 手势：把这次按压**取消**掉（Slint 收到 Exited 会 pressed=false 并
+            // 放弃 click），然后把方向交给应用层。
+            Some(sw) => {
+                let _ = window.dispatch_event_with_result(WindowEvent::PointerExited);
+                crate::fire_swipe(sw);
+            }
+            None => {
+                let _ = window.dispatch_event_with_result(WindowEvent::PointerReleased {
+                    position: self.logical_position(),
+                    button: PointerEventButton::Left,
+                });
+            }
+        }
     }
 
     /// Whether the slot the driver is currently describing is the one we follow.
@@ -253,9 +350,18 @@ impl TouchInput {
         }
         let position = self.logical_position();
         let pointer_event = if self.pressed {
+            // 还在按着：顺便判断位移够不够成手势（只判一次，判完就一直算手势）。
+            if self.swipe.is_none() {
+                let dx = position.x - self.press_x;
+                let dy = position.y - self.press_y;
+                self.swipe = classify_gesture(dx, dy, self.press_x, self.press_y);
+            }
             WindowEvent::PointerMoved { position }
         } else {
             self.pressed = true;
+            self.press_x = position.x;
+            self.press_y = position.y;
+            self.swipe = None;
             WindowEvent::PointerPressed {
                 position,
                 button: PointerEventButton::Left,

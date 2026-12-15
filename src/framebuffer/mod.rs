@@ -9,7 +9,7 @@ use ffi::{
     MXCFB_SEND_UPDATE_MTK, MXCFB_SEND_UPDATE_REX, MXCFB_SEND_UPDATE_ZELDA,
     MXCFB_WAIT_FOR_UPDATE_COMPLETE, TEMP_USE_AMBIENT, UPDATE_MODE_FULL, UPDATE_MODE_PARTIAL,
     UpdateMarkerData, UpdateRect, UpdateRequest, UpdateRequestMtk, UpdateRequestRex,
-    UpdateRequestZelda, WAVEFORM_MODE_AUTO, WAVEFORM_MODE_GC16,
+    UpdateRequestZelda, WAVEFORM_MODE_AUTO, WAVEFORM_MODE_GC16, WAVEFORM_MODE_GL16,
 };
 
 /// Which MXCFB update ioctl this kernel accepts, varies with the Kindle model
@@ -50,6 +50,15 @@ pub(crate) struct Framebuffer {
     /// The update ioctl variant this kernel accepts, cached after the first
     /// successful refresh. `None` until then.
     update_variant: Cell<Option<UpdateVariant>>,
+    /// 局部刷新能不能用 GL16（16 级灰、**不闪**）。
+    ///
+    /// 之前局部刷新用的是 `WAVEFORM_MODE_AUTO`：让驱动自己挑波形。可正文页
+    /// 一次翻页要改 976×1315 —— 差不多整屏的 80%，驱动按"大改动"处理就挑
+    /// 了会黑白的 GC16，于是**每翻一页都闪一下**（真机反馈"翻页时先是闪烁
+    /// 一下，然后显示当前页然后快速渲染下一页"）。GL16 就是给这种场景用的：
+    /// 灰度照画、不闪；残影靠我们的"每 N 页整屏 GC16"清。
+    /// 万一某些机型不认 GL16（ioctl 报错），退回 AUTO。
+    gl16_ok: Cell<bool>,
 }
 
 // SAFETY: The mmap is process-wide and we only access it from the event loop thread.
@@ -141,6 +150,7 @@ impl Framebuffer {
             height,
             stride,
             update_variant: Cell::new(None),
+            gl16_ok: Cell::new(true),
         })
     }
 
@@ -303,7 +313,9 @@ impl Framebuffer {
         }
     }
 
-    /// Partial refresh of a dirty rectangle
+    /// Partial refresh of a dirty rectangle.
+    ///
+    /// 优先用 GL16（灰度、不闪）；kernel 不认就退回 AUTO 并记住，之后不再试。
     pub(crate) fn refresh_region(
         &self,
         origin: slint::PhysicalPosition,
@@ -312,16 +324,42 @@ impl Framebuffer {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        self.send_update(
-            UpdateRect {
-                top: origin.y as u32,
-                left: origin.x as u32,
-                width: size.width,
-                height: size.height,
-            },
-            WAVEFORM_MODE_AUTO,
-            UPDATE_MODE_PARTIAL,
-        );
+        let region = UpdateRect {
+            top: origin.y as u32,
+            left: origin.x as u32,
+            width: size.width,
+            height: size.height,
+        };
+        if self.gl16_ok.get() && self.send_update_ok(region, WAVEFORM_MODE_GL16, UPDATE_MODE_PARTIAL) {
+            if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
+                eprintln!("[fb] waveform=GL16（不闪）partial {}x{}", region.width, region.height);
+            }
+            return;
+        }
+        self.send_update(region, WAVEFORM_MODE_AUTO, UPDATE_MODE_PARTIAL);
+        if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
+            eprintln!("[fb] waveform=AUTO partial {}x{}", region.width, region.height);
+        }
+    }
+
+    /// 和 [`Self::send_update`] 一样，但把成败返回出来（用于 GL16 探测）。
+    fn send_update_ok(&self, region: UpdateRect, waveform: u32, mode: u32) -> bool {
+        match self.update_variant.get() {
+            Some(UpdateVariant::Unsupported) => false,
+            Some(variant) => {
+                let ok = self.send_update_variant(variant, region, waveform, mode);
+                if !ok {
+                    self.gl16_ok.set(false);
+                    log::warn!("WAVEFORM_MODE_GL16 被拒绝（waveform={waveform}），局部刷新退回 AUTO");
+                }
+                ok
+            }
+            None => {
+                // 还没探过 ioctl 变体：走 send_update 的探测路径，并认为成功
+                self.send_update(region, waveform, mode);
+                true
+            }
+        }
     }
 }
 

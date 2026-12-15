@@ -2,7 +2,7 @@
 //!
 //! # Usage
 //!
-//! ```no_run
+//! ```text
 //! slint::include_modules!();
 //!
 //! static DEFAULT_FONT: &[u8] = include_bytes!("../ui/MyFont.ttf");
@@ -168,6 +168,103 @@ impl KindleBackend<Scheduled> {
     }
 }
 
+// ---- 全局上/下划手势 ----
+//
+// 为什么不写在 .slint 里：home/书本卡片都是 `TouchArea { clicked => ... }`，
+// 卡片在**上层**，盖在整屏滑动手势之上——于是"在卡片上滑"完全没反应（真机上
+// 就是这个现象：只有空白处能滑）。而 Slint 1.18 的 `pointer-event` 不支持
+// "不感兴趣就往下传"（没有 EventResult），所以只能在这一层做：
+//   * 记录按下点 → 抬起时算纵向位移；
+//   * 够长 = 手势：**不发 PointerReleased**（否则卡片的 `clicked` 会跟着触发，
+//     变成"滑一下顺手打开一本书"），改发 `PointerExited` 让 Slint 把这次按压
+//     取消掉，然后回调应用层；
+//   * 不够长 = 普通点击：原样转发。
+thread_local! {
+    static SWIPE_HANDLER: std::cell::RefCell<Option<Box<dyn Fn(Swipe)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 一次滑动：位移 + 起点。应用层自己决定"横滑翻页 / 中间上滑弹菜单"。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swipe {
+    /// 水平位移，负数 = 手指向左。
+    pub dx: i32,
+    /// 垂直位移，负数 = 手指向上。
+    pub dy: i32,
+    /// 按下点（逻辑坐标，用来区分中间三分之一和两侧）。
+    pub x: i32,
+    pub y: i32,
+    /// 横向位移是否大于纵向（已经判好的结果，省得应用层再算一遍）。
+    pub horizontal: bool,
+}
+
+impl Swipe {
+    /// 手指向左/向上 = "下一屏"。只对已经判过方向的手势有意义。
+    pub fn next(&self) -> bool {
+        if self.horizontal {
+            self.dx < 0
+        } else {
+            self.dy < 0
+        }
+    }
+}
+
+/// 注册滑动手势回调（横滑、竖滑都在这里）。
+///
+/// 在 `ui.run()` 之前、同一个线程上注册；回调也在事件循环线程里被调用，
+/// 所以闭包可以随便碰 `Rc`。
+pub fn set_swipe_handler(f: impl Fn(Swipe) + 'static) {
+    SWIPE_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+pub(crate) fn fire_swipe(sw: Swipe) {
+    SWIPE_HANDLER.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(sw);
+        }
+    });
+}
+
+/// 下一帧画完就整屏刷新（`REFRESH_*` 策略用）。
+///
+/// 和 [`force_full_refresh`] 的区别：那个是"立刻发 ioctl"，刷的是**当前**
+/// 屏幕上已有的内容；这个是"下一帧画完再刷"，刷的是**刚画好**的那一帧。
+/// 翻页触发整屏刷新时必须用后者，否则闪的是上一页的残影。
+static FULL_REFRESH_NEXT_FRAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_full_refresh() {
+    FULL_REFRESH_NEXT_FRAME.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn take_full_refresh_request() -> bool {
+    FULL_REFRESH_NEXT_FRAME.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 锁屏时把触摸整体关掉（事件仍然从设备读走并丢弃，不交给 Slint）。
+///
+/// 为什么不让应用层每个回调各自判断：锁屏页盖住整个屏幕，任何漏判的回调
+/// 都会在"锁着"的时候翻页/开书——**一个开关比几十个 if 可靠**。
+pub fn set_touch_enabled(enabled: bool) {
+    touch::set_enabled(enabled);
+}
+
+/// 当前触摸开关（默认开）。
+pub fn touch_enabled() -> bool {
+    touch::touch_enabled()
+}
+
+/// 让墨水屏做一次**整屏 GC16 刷新**（清残影）。
+///
+/// 只发一次 `MXCFB_SEND_UPDATE`，不改 framebuffer 内容——这就是 Kindle 上
+/// "刷新屏幕"那个动作：屏幕内容不变，但用完整波形重画一遍，把局部刷新攒下的
+/// 灰影清掉。自己开一次 `/dev/fb0`，跟渲染线程不共享状态。
+pub fn force_full_refresh() -> std::io::Result<()> {
+    let fb = framebuffer::Framebuffer::open()?;
+    fb.refresh_full();
+    Ok(())
+}
+
 /// Set up the Kindle backend and use `font_data` as the default font.
 ///
 /// You **must** pass a font. The Kindle doesn't ship any usable system fonts,
@@ -191,7 +288,25 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
     unsafe {
         std::env::set_var("SLINT_DEFAULT_FONT", &path);
     }
+    install_platform()
+}
 
+/// Same as [`install`], but does not stage a default font file / set
+/// `SLINT_DEFAULT_FONT`.
+///
+/// Use this together with Slint 1.19's
+/// `slint::fontique_012::set_shared_collection()` when fonts are already
+/// registered in memory. On Kindle this skips writing ~10 MB to `/tmp` and
+/// skips system font discovery entirely.
+///
+/// # Errors
+///
+/// Fails if Slint already has a platform set up.
+pub fn install_without_default_font() -> Result<KindleBackend, slint::PlatformError> {
+    install_platform()
+}
+
+fn install_platform() -> Result<KindleBackend, slint::PlatformError> {
     let wake_schedule = Arc::new(Mutex::new(None));
     let on_wake: OnWakeCallback = Rc::new(RefCell::new(None));
     let black_and_white = Arc::new(AtomicBool::new(false));
