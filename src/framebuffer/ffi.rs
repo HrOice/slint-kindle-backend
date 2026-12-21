@@ -189,6 +189,10 @@ const _: () = assert!(std::mem::size_of::<UpdateRequestMtk>() == 96);
 // Blocks until the EPDC has finished applying the update with a given marker.
 pub(super) const MXCFB_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xc008_462f;
 
+// 等某次更新"提交"给 EPDC（还没画完）。KOReader 的
+// `MXCFB_WAIT_FOR_UPDATE_SUBMISSION`（0x40044637，取一个 u32 marker）。
+pub(super) const MXCFB_WAIT_FOR_UPDATE_SUBMISSION: libc::c_ulong = 0x4004_4637;
+
 #[repr(C)]
 #[derive(Default)]
 pub(super) struct UpdateMarkerData {
@@ -196,9 +200,24 @@ pub(super) struct UpdateMarkerData {
     pub(super) collision_test: u32,
 }
 
+pub(super) const WAVEFORM_MODE_DU: u32 = 1; // 1-bit fast update (grayscale->B/W)
+/// GC16_FAST（0x3）：中保真、**会闪**（KOReader 用它当 `hist_gray_waveform_mode` 的默认）。
+pub(super) const WAVEFORM_MODE_GC16_FAST: u32 = 3;
+/// A2（0x4）：2 级灰度、最快的动画波形（KOReader 用在键盘/滑动手势）。
+pub(super) const WAVEFORM_MODE_A2: u32 = 4;
+/// GL16_FAST（0x6）：GL16 的快版（非 Carta 的 Kindle 局部刷用它）。
+pub(super) const WAVEFORM_MODE_GL16_FAST: u32 = 6;
+/// `flags` 位：把这个区域按 2 级黑白量化（DU/A2 更新时用，KOReader 的
+/// `EPDC_FLAG_FORCE_MONOCHROME`，值 2）。
+pub(super) const EPDC_FLAG_FORCE_MONOCHROME: u32 = 2;
 pub(super) const WAVEFORM_MODE_GC16: u32 = 2; // Full 16-level grayscale refresh (slow, high quality)
-/// 16 级灰度、**不闪**（GL16）。翻页那种"画面换了但不想黑白闪一下"用这个。
-pub(super) const WAVEFORM_MODE_GL16: u32 = 3;
+/// 16 级灰度、**不闪**（GL16，Kindle mxcfb-kindle.h: 0x5）。
+/// 注意不是 0x3 —— 0x3 是 GC16_FAST（medium fidelity），仍会闪/残影。
+pub(super) const WAVEFORM_MODE_GL16: u32 = 5;
+/// Regal/REAGL（0x8）：Carta 屏（PW2/PW3）上原厂阅读器做局部刷新用的波形。
+/// Kindle 内核要求 REAGL 以 `UPDATE_MODE_FULL` 提交（`update_region` 仍只限脏矩形），
+/// 它不会黑屏闪烁；残影比 GL16 控制得更好。ioctl 不认时退回 GL16。
+pub(super) const WAVEFORM_MODE_REAGL: u32 = 8;
 pub(super) const WAVEFORM_MODE_AUTO: u32 = 257; // Let the driver pick the best waveform
 pub(super) const UPDATE_MODE_PARTIAL: u32 = 0; // Only redraw the dirty region
 pub(super) const UPDATE_MODE_FULL: u32 = 1; // Flash the whole screen (clears ghosting)

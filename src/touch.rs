@@ -79,7 +79,19 @@ pub(crate) struct TouchInput {
     press_y: f32,
     /// 本次按压是否已经被判定成滑动手势（判定后不再发 Released）。
     swipe: Option<crate::Swipe>,
+    /// 按下时刻，用来判长按（`LONG_PRESS_MS`）。
+    press_at: Option<std::time::Instant>,
+    /// 这次按压已经报过长按（报完就不再当点击）。
+    long_fired: bool,
+    /// 已经报到第几档（0 = 还没报过）。
+    long_tier: u8,
 }
+
+/// 长按的三档时刻（毫秒）→ 选区粒度（1 字/词、2 半句、3 整句）。
+/// 按住不放会依次收到三档，应用层逐级扩大选区。
+pub(crate) const LONG_PRESS_TIERS: [(u64, u8); 3] = [(500, 1), (1000, 2), (1500, 3)];
+/// 长按允许的抖动（逻辑像素）：超过它就算"在滑动"，不报长按。
+pub(crate) const LONG_PRESS_SLOP: f32 = 48.0;
 
 /// 触摸是否被禁用（锁屏时置 false）。全局开关，锁屏/解锁各翻一次。
 static TOUCH_ENABLED: std::sync::atomic::AtomicBool =
@@ -116,9 +128,27 @@ pub(crate) fn classify_gesture(dx: f32, dy: f32, x: f32, y: f32) -> Option<crate
 
 impl TouchInput {
     pub(crate) fn open(screen_width: u32, screen_height: u32) -> std::io::Result<Self> {
+        Self::open_with(screen_width, screen_height, true)
+    }
+
+    /// 重新打开：**不用** `KINDLE_TOUCH_DEVICE` 那个（注入器退出后节点就没了），
+    /// 直接找面板自己的触摸设备。
+    pub(crate) fn reopen(screen_width: u32, screen_height: u32) -> std::io::Result<Self> {
+        Self::open_with(screen_width, screen_height, false)
+    }
+
+    fn open_with(
+        screen_width: u32,
+        screen_height: u32,
+        allow_env: bool,
+    ) -> std::io::Result<Self> {
         // An explicit device wins, so a uinput test device can stand in for
         // the panel's controller (e.g. when verifying gestures in an emulator).
-        let path = match std::env::var("KINDLE_TOUCH_DEVICE") {
+        let path = match if allow_env {
+            std::env::var("KINDLE_TOUCH_DEVICE")
+        } else {
+            Err(std::env::VarError::NotPresent)
+        } {
             Ok(p) if !p.is_empty() => {
                 log::info!("using touch device from KINDLE_TOUCH_DEVICE: {p}");
                 p
@@ -182,6 +212,9 @@ impl TouchInput {
             press_x: 0.0,
             press_y: 0.0,
             swipe: None,
+            press_at: None,
+            long_fired: false,
+            long_tier: 0,
         })
     }
 
@@ -246,11 +279,24 @@ impl TouchInput {
             press_x: 0.0,
             press_y: 0.0,
             swipe: None,
+            press_at: None,
+            long_fired: false,
+            long_tier: 0,
         }
     }
 
     pub(crate) fn fd(&self) -> libc::c_int {
         self.file_descriptor
+    }
+
+    /// 平台 poll 超时：手指按着、还没判成长按/滑动时，最多等 50ms 就要回来
+    /// 检查长按（否则 poll 会一直睡到下一个事件，长按永远不触发）。
+    pub(crate) fn next_timeout(&self) -> Option<std::time::Duration> {
+        if self.pressed && self.long_tier < 3 && self.swipe.is_none() && self.press_at.is_some() {
+            Some(std::time::Duration::from_millis(50))
+        } else {
+            None
+        }
     }
 
     /// Read any waiting touch events and forward them to the window as pointer events.
@@ -267,6 +313,13 @@ impl TouchInput {
             while self.read_event().is_some() {}
             return;
         }
+        // **先把内核里已经排队的事件读干净，再判长按。**
+        //
+        // 以前先算 elapsed 再 read_event：Slint 重绘一帧（全屏/浮层切换）
+        // 在 PW3 上要几百毫秒，用户点「返回」时按下+抬起都在 fd 队列里，等
+        // 主循环回来时 elapsed 已 >= 500ms，于是普通点击被误判成长按（发
+        // PointerExited 取消 click）——真机上表现为「评论页点返回没反应」。
+        // 现在读到抬指会把 pressed 清掉，长按自然不会误报。
         while let Some(event) = self.read_event() {
             match (event.kind, event.code) {
                 (EVENT_ABSOLUTE_AXIS, TOUCH_SLOT) => {
@@ -296,6 +349,35 @@ impl TouchInput {
                 _ => {}
             }
         }
+        // 长按：手指还按着、没动过（没判成滑动）→ 按按住时长逐级报档
+        // （500ms 字/词、1000ms 半句、1500ms 整句）。平台循环在按着时会带
+        // 50ms 超时醒来，所以这里不用定时器。
+        // 第一次触发时就把这次按压"取消"掉（发 PointerExited，Slint 不会
+        // 再发 click）；后续档位只加报事件、不再重复发 PointerExited。
+        if self.pressed && self.swipe.is_none() {
+            if let Some(at) = self.press_at {
+                let elapsed = at.elapsed().as_millis() as u64;
+                let mut fired = 0u8;
+                for (ms, tier) in LONG_PRESS_TIERS {
+                    if elapsed >= ms && tier > self.long_tier {
+                        fired = tier;
+                    }
+                }
+                if fired > 0 {
+                    self.long_tier = fired;
+                    let (x, y) = (self.press_x, self.press_y);
+                    if !self.long_fired {
+                        self.long_fired = true;
+                        let _ = window.dispatch_event_with_result(WindowEvent::PointerExited);
+                    }
+                    crate::fire_long_press(crate::LongPress {
+                        x: x as i32,
+                        y: y as i32,
+                        tier: fired,
+                    });
+                }
+            }
+        }
     }
 
     fn read_event(&self) -> Option<TouchInputEvent> {
@@ -318,9 +400,33 @@ impl TouchInput {
 
     fn release(&mut self, window: &MinimalSoftwareWindow) {
         if !self.pressed {
+            self.press_at = None;
+            self.long_fired = false;
+            self.long_tier = 0;
             return;
         }
         self.pressed = false;
+        let held = self
+            .press_at
+            .map(|at| at.elapsed().as_millis())
+            .unwrap_or(0);
+        self.press_at = None;
+        if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
+            eprintln!(
+                "[{}] [touch] release held={}ms long_fired={} swipe={}",
+                crate::platform::hms_ms(),
+                held,
+                self.long_fired,
+                self.swipe.is_some()
+            );
+        }
+        if self.long_fired {
+            // 长按过：这次按压不是点击（PointerExited 早在第一次触发时发过了）。
+            self.long_fired = false;
+            self.long_tier = 0;
+            self.swipe = None;
+            return;
+        }
         match self.swipe.take() {
             // 手势：把这次按压**取消**掉（Slint 收到 Exited 会 pressed=false 并
             // 放弃 click），然后把方向交给应用层。
@@ -348,6 +454,10 @@ impl TouchInput {
         if self.tracked_slot.is_none() {
             return;
         }
+        // 长按已经报过：不再把 pointer 事件塞给 Slint（否则松手会当成点击）。
+        if self.long_fired {
+            return;
+        }
         let position = self.logical_position();
         let pointer_event = if self.pressed {
             // 还在按着：顺便判断位移够不够成手势（只判一次，判完就一直算手势）。
@@ -355,6 +465,13 @@ impl TouchInput {
                 let dx = position.x - self.press_x;
                 let dy = position.y - self.press_y;
                 self.swipe = classify_gesture(dx, dy, self.press_x, self.press_y);
+                if self.swipe.is_none()
+                    && (dx.abs() > LONG_PRESS_SLOP || dy.abs() > LONG_PRESS_SLOP)
+                {
+                    // 动了但还不够滑动阈值：这次按压不再是"按住不动"，
+                    // 长按不再触发（否则拖到一半松手会弹选区）。
+                    self.press_at = None;
+                }
             }
             WindowEvent::PointerMoved { position }
         } else {
@@ -362,6 +479,9 @@ impl TouchInput {
             self.press_x = position.x;
             self.press_y = position.y;
             self.swipe = None;
+            self.press_at = Some(std::time::Instant::now());
+            self.long_fired = false;
+            self.long_tier = 0;
             WindowEvent::PointerPressed {
                 position,
                 button: PointerEventButton::Left,

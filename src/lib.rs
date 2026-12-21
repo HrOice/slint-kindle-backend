@@ -18,7 +18,7 @@
 //! ```
 
 mod framebuffer;
-mod platform;
+pub(crate) mod platform;
 mod power;
 mod touch;
 mod wakeup;
@@ -217,6 +217,36 @@ pub fn set_swipe_handler(f: impl Fn(Swipe) + 'static) {
     SWIPE_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
 }
 
+/// 一次长按：按下的位置（逻辑坐标）+ 档位。
+///
+/// 档位按按住时长递增（对齐 APK：字 → 半句 → 整句）：
+/// 1 = 500ms（字/词）、2 = 1000ms（半句）、3 = 1500ms（整句）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LongPress {
+    pub x: i32,
+    pub y: i32,
+    pub tier: u8,
+}
+
+thread_local! {
+    static LONG_PRESS_HANDLER: std::cell::RefCell<Option<Box<dyn Fn(LongPress)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 注册长按回调（按住不动 500ms）。和 `set_swipe_handler` 一样在 `ui.run()`
+/// 之前、同一个线程上注册。
+pub fn set_long_press_handler(f: impl Fn(LongPress) + 'static) {
+    LONG_PRESS_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+pub(crate) fn fire_long_press(lp: LongPress) {
+    LONG_PRESS_HANDLER.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(lp);
+        }
+    });
+}
+
 pub(crate) fn fire_swipe(sw: Swipe) {
     SWIPE_HANDLER.with(|h| {
         if let Some(f) = h.borrow().as_ref() {
@@ -241,6 +271,24 @@ pub(crate) fn take_full_refresh_request() -> bool {
     FULL_REFRESH_NEXT_FRAME.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// 下一帧强制**整窗重绘**（但不用 GC16 黑闪，仍走局部无闪波形刷新整屏）。
+///
+/// 用于整屏模式切换（目录/笔记→正文、返回书架等）。Slint 的软件渲染器
+/// 平时只重画 dirty 区域；条件组件整棵树替换时，残留的旧像素在墨水屏上
+/// 看起来像旧文字叠在新页面上（真机反馈"目录跳转后文本像加粗变大，翻页
+/// 回来才恢复"）。清掉渲染缓存后下一帧会把整屏重新写进 framebuffer，
+/// 再交给 REAGL/GL16 整屏区域更新，不需要闪黑。
+static FULL_REPAINT_NEXT_FRAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_full_repaint() {
+    FULL_REPAINT_NEXT_FRAME.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn take_full_repaint_request() -> bool {
+    FULL_REPAINT_NEXT_FRAME.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 锁屏时把触摸整体关掉（事件仍然从设备读走并丢弃，不交给 Slint）。
 ///
 /// 为什么不让应用层每个回调各自判断：锁屏页盖住整个屏幕，任何漏判的回调
@@ -263,6 +311,20 @@ pub fn force_full_refresh() -> std::io::Result<()> {
     let fb = framebuffer::Framebuffer::open()?;
     fb.refresh_full();
     Ok(())
+}
+
+/// 设置 RTC 唤醒闹钟（`+secs` 秒后）。挂起前调一下，即使没有按键也能
+/// 定期醒来（电源键本来也能唤醒；这条是兜底）。
+pub fn arm_wakealarm(secs: u64) -> std::io::Result<()> {
+    let path = power::find_wakealarm()?;
+    power::arm_wakealarm(&path, Duration::from_secs(secs.max(1)))
+}
+
+/// 立刻把 SoC 挂起（写 `/sys/power/state` = `mem`）。**阻塞**直到被唤醒
+/// （电源键 / RTC alarm）。失败（比如模拟器没建模 suspend）只返回错误，
+/// 调用方可以继续跑。
+pub fn suspend_to_ram() -> std::io::Result<()> {
+    power::suspend_to_mem()
 }
 
 /// Set up the Kindle backend and use `font_data` as the default font.

@@ -11,7 +11,7 @@ use slint::platform::software_renderer::{
 };
 use slint::platform::{EventLoopProxy, Platform, PlatformError, WindowAdapter};
 
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{self, Framebuffer};
 use crate::power::{arm_wakealarm, find_wakealarm, suspend_to_mem};
 use crate::touch::{TouchInput, has_accelerometer};
 use crate::wakeup::{self, KindleEventLoopProxy, Queue, Wakeup};
@@ -20,6 +20,8 @@ use crate::{OnWakeCallback, WakeSchedule};
 // Animations get redrawn at most ~30 fps. E-ink can't keep up with anything
 // faster, so quicker wakes would just waste battery.
 const ANIMATION_FRAME: Duration = Duration::from_millis(33);
+/// 触摸 fd 死掉后隔多久重开一次。
+const TOUCH_REOPEN_AFTER: Duration = Duration::from_secs(4);
 
 /// 帧号：`KINDLE_FB_DEBUG=1` 时每帧打一行（排查"翻页闪两次/闪一下再画"用）。
 static FRAME: AtomicU32 = AtomicU32::new(0);
@@ -27,6 +29,8 @@ static FRAME: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct KindlePlatform {
     pub(crate) window: Rc<MinimalSoftwareWindow>,
     start: Instant,
+    /// 进程启动时的 CLOCK_BOOTTIME（含挂起时间的单调时钟）。
+    start_boot: Duration,
     queue: Queue,
     wakeup: Wakeup,
     quit_flag: Arc<AtomicBool>,
@@ -48,6 +52,7 @@ impl KindlePlatform {
         Ok(Self {
             window,
             start: Instant::now(),
+            start_boot: boottime().unwrap_or_default(),
             queue: Arc::new(Mutex::new(Vec::new())),
             wakeup,
             quit_flag: Arc::new(AtomicBool::new(false)),
@@ -118,7 +123,13 @@ impl Platform for KindlePlatform {
     }
 
     fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
+        // 用 CLOCK_BOOTTIME（把挂起时间也算进单调时钟）：`Instant` 是
+        // CLOCK_MONOTONIC，**休眠期间不走**，于是 resume 后 Slint 觉得"没过
+        // 多久"，所有挂起前定的定时器（解锁超时、心跳等）都得再等一整轮。
+        match boottime() {
+            Some(now) => now.saturating_sub(self.start_boot),
+            None => self.start.elapsed(),
+        }
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -147,8 +158,10 @@ impl Platform for KindlePlatform {
         // 面板几何打一行日志：非 1072×1448 的设备上，我们的界面（按 PW3 的
         // 1072×1448 绝对坐标画的）会被裁/留白，这行是判断依据。
         eprintln!(
-            "[fb] 面板 {}×{}（界面按 1072×1448 设计）",
-            frame_buffer.width, frame_buffer.height
+            "[{}] [fb] 面板 {}×{}（界面按 1072×1448 设计）",
+            hms(),
+            frame_buffer.width,
+            frame_buffer.height
         );
         frame_buffer.fill(0xff);
         frame_buffer.refresh_full();
@@ -156,6 +169,8 @@ impl Platform for KindlePlatform {
         let width = frame_buffer.width as usize;
         let mut rgb_buffer = vec![Rgb8Pixel::default(); width * frame_buffer.height as usize];
         let mut gray_buffer = vec![0u8; width];
+        // 整块脏矩形的灰度（判定波形 + 阈值需要两遍处理）。
+        let mut gray_region_buffer = vec![0u8; width * frame_buffer.height as usize];
 
         let render_offset = launch_render_offset();
         let add_launch_offset = |app_rotation: u32| (app_rotation + render_offset) % 360;
@@ -178,6 +193,10 @@ impl Platform for KindlePlatform {
         // if a schedule is configured.
         let wakealarm = find_wakealarm().ok();
         let mut last_interaction = Instant::now();
+        // 触摸 fd 死掉（uinput 注入器退出、设备节点重建、驱动重绑定）后，
+        // 隔一会儿重新打开一次——否则整个 app 会变成"能看不能点"，
+        // 在用户眼里就是"卡住了"（实测踩到过两次）。
+        let mut touch_retry_at: Option<Instant> = None;
         // 触摸 fd 可能在运行中消失（模拟器里的注入器退出）；置 false 后不再 poll 它。
 
 
@@ -198,6 +217,45 @@ impl Platform for KindlePlatform {
                 (false, Some(d)) => duration_to_ms(d),
                 (false, None) => -1,
             };
+            // 触摸死掉时定期醒来重试（最多 2 秒一次）。
+            let timeout_ms = if !touch_alive && touch_retry_at.is_some() {
+                let ms = duration_to_ms(std::time::Duration::from_secs(2));
+                if timeout_ms < 0 {
+                    ms
+                } else {
+                    timeout_ms.min(ms)
+                }
+            } else {
+                timeout_ms
+            };
+            // 手指按着等长按的时候必须定期醒来（长按判定在 `touch.poll` 里）。
+            let timeout_ms = match touch_input.next_timeout() {
+                Some(d) => {
+                    let ms = duration_to_ms(d);
+                    if timeout_ms < 0 {
+                        ms
+                    } else {
+                        timeout_ms.min(ms)
+                    }
+                }
+                None => timeout_ms,
+            };
+
+            if !touch_alive {
+                if let Some(at) = touch_retry_at {
+                    if Instant::now() >= at {
+                        match TouchInput::reopen(frame_buffer.width, frame_buffer.height) {
+                            Ok(t) => {
+                                log::warn!("touch 设备已重新打开，恢复触摸输入");
+                                touch_input = t;
+                                touch_alive = true;
+                            }
+                            Err(e) => log::debug!("touch 重开失败：{e}"),
+                        }
+                        touch_retry_at = Some(Instant::now() + TOUCH_REOPEN_AFTER);
+                    }
+                }
+            }
 
             // [0] - touch events file descriptor
             // [1] - wakeup pipe for userland application threads
@@ -242,13 +300,14 @@ impl Platform for KindlePlatform {
             // 之前这里直接 Err → 进程退出，看起来像"app 自己崩了"。
             if file_descriptors[0].revents & err_bits != 0 {
                 log::warn!(
-                    "touch fd died (revents={:#x})，摘掉它继续运行（不再有触摸输入）",
+                    "touch fd died (revents={:#x})，摘掉它并尝试重新打开触摸设备",
                     file_descriptors[0].revents
                 );
                 file_descriptors[0].fd = -1;
                 file_descriptors[0].events = 0;
                 file_descriptors[0].revents = 0;
                 touch_alive = false;
+                touch_retry_at = Some(Instant::now() + TOUCH_REOPEN_AFTER);
             }
             if file_descriptors[1].revents & err_bits != 0 {
                 return Err(PlatformError::Other(format!(
@@ -304,25 +363,61 @@ impl Platform for KindlePlatform {
                     270 => RenderingRotation::Rotate270,
                     _ => RenderingRotation::NoRotation,
                 });
-                if rotation_changed {
+                if rotation_changed || crate::take_full_repaint_request() {
+                    // 清空 partial renderer 缓存：下一帧按整窗重新绘制。
                     renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
                     renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
                 }
+                let render_t0 = std::time::Instant::now();
                 let dirty = renderer.render(&mut rgb_buffer, width);
                 let origin = dirty.bounding_box_origin();
                 let size = dirty.bounding_box_size();
                 let (x0, y0) = (origin.x as usize, origin.y as usize);
                 let (w, h) = (size.width as usize, size.height as usize);
 
-                let gray = &mut gray_buffer[..w];
+                // 先把这块脏矩形转成灰度（顺便统计"中间灰"占比），**然后**才决定
+                // 波形 —— 默认保留灰阶（GL16 16 级波形）让文字抗锯齿显示更平滑；
+                // 只有显式 DU / black_and_white 才阈值成纯黑/纯白（见 `want_du`）。
+                let gray_region = &mut gray_region_buffer[..w * h];
+                let mut mid_gray: usize = 0;
                 for row in 0..h {
                     let start = (y0 + row) * width + x0;
                     let rgb = &rgb_buffer[start..start + w];
-                    for (g, p) in gray.iter_mut().zip(rgb.iter()) {
-                        let value =
+                    let dst = &mut gray_region[row * w..(row + 1) * w];
+                    for (g, p) in dst.iter_mut().zip(rgb.iter()) {
+                        let raw =
                             ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
-                        // Black-and-white mode forces pure black/white based on threshold
-                        *g = if black_and_white {
+                        // 白点/黑点校正：Theme 的纸色是 #fcfcfa（luma 251）、墨色是
+                        // #161616（luma 22）。16 级波形下 251 会变成浅灰底，看起来
+                        // 整页发灰；把接近纸白/墨黑的两端钳到 255/0，中间灰阶（字形
+                        // 抗锯齿）原样保留，文字既平滑又不会灰底。
+                        let value = if raw >= 248 {
+                            255
+                        } else if raw <= 24 {
+                            0
+                        } else {
+                            raw
+                        };
+                        if (24..=232).contains(&value) {
+                            mid_gray += 1;
+                        }
+                        *g = value;
+                    }
+                }
+                let gray_ratio = if w * h > 0 {
+                    mid_gray as f32 / (w * h) as f32
+                } else {
+                    0.0
+                };
+                let use_du = framebuffer::want_du(gray_ratio);
+                // 2 级波形（DU）要求纯黑/纯白像素：自己做阈值（和 black_and_white
+                // 模式同一个阈值 128），这样字的中锋和笔画不会被灰边"吃掉"。
+                let threshold = black_and_white || use_du;
+                let gray = &mut gray_buffer[..w];
+                for row in 0..h {
+                    let src = &gray_region[row * w..(row + 1) * w];
+                    for (g, &value) in gray.iter_mut().zip(src.iter()) {
+                        *g = if threshold {
                             if value < 128 { 0x00 } else { 0xff }
                         } else {
                             value
@@ -337,19 +432,36 @@ impl Platform for KindlePlatform {
                 let full = crate::take_full_refresh_request();
                 if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
                     eprintln!(
-                        "[fb] render#{} dirty=({},{} {}x{}) {}",
+                        "[{}] [fb] render#{} dirty=({},{} {}x{}) {} {:.0}ms",
+                        hms_ms(),
                         FRAME.fetch_add(1, Ordering::Relaxed) + 1,
                         x0,
                         y0,
                         w,
                         h,
-                        if full { "FULL(GC16)" } else { "partial" }
+                        if full { "FULL(GC16)" } else { "partial" },
+                        render_t0.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                let t_refresh = std::time::Instant::now();
                 if rotation_changed || full {
+                    // 整屏 GC16 一定会看到"黑闪"，所以每次都记一行（不靠调试开关）：
+                    // 真机反馈"翻页还是闪黑"时，run.log 里这行能直接定位是谁触发的。
+                    eprintln!(
+                        "[{}] [fb] 整屏 GC16 刷新 · 原因={}",
+                        hms(),
+                        if rotation_changed { "旋转" } else { "request_full_refresh" }
+                    );
                     frame_buffer.refresh_full();
                 } else {
-                    frame_buffer.refresh_region(origin, size);
+                    frame_buffer.refresh_region(origin, size, gray_ratio, use_du);
+                }
+                if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
+                    eprintln!(
+                        "[{}] [fb] refresh took {:.0}ms",
+                        hms_ms(),
+                        t_refresh.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
             });
         }
@@ -375,4 +487,39 @@ fn launch_render_offset() -> u32 {
             .output()
             .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"D");
     if flipped { 180 } else { 0 }
+}
+
+/// 本地时间 `HH:MM:SS`（`run.log` 逐行时间戳；和 `weread_kindle::clock::local_hms` 同格式）。
+/// `HH:MM:SS.mmm`（调试用，毫秒精度，便于把「触摸 → 渲染」串起来算耗时）。
+pub(crate) fn hms_ms() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:03}", hms(), now.subsec_millis())
+}
+
+pub(crate) fn hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    } else {
+        String::new()
+    }
+}
+
+/// `CLOCK_BOOTTIME`（单调时钟，**含 suspend-to-RAM 的时间**）。
+/// 失败返回 None（调用方退回 `Instant`）。
+fn boottime() -> Option<Duration> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // CLOCK_BOOTTIME = 7（Linux）
+    let rc = unsafe { libc::clock_gettime(7, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 {
+        return None;
+    }
+    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
 }
