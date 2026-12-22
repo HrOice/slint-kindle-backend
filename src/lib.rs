@@ -255,6 +255,37 @@ pub(crate) fn fire_swipe(sw: Swipe) {
     });
 }
 
+// ---- 全局点击（应用层做"左下角双击开关背光"等跨页面手势）----
+//
+// 为什么不在 .slint 里做：要让手势在所有页面生效，就必须在每页的控件
+// **上层**放 TouchArea，但那会抢走左下角原有按钮（首页 tab 栏等）的点击。
+// 在触摸层记录每次普通点击的按下点，应用层自己判断双击，单次点击仍然
+// 原样交给 Slint。
+thread_local! {
+    static TAP_HANDLER: std::cell::RefCell<Option<Box<dyn Fn(Tap)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 一次普通点击（没有变成滑动 / 长按）：按下点，逻辑坐标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tap {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// 注册点击回调（在 `ui.run()` 之前、同一个线程上注册）。
+pub fn set_tap_handler(f: impl Fn(Tap) + 'static) {
+    TAP_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+pub(crate) fn fire_tap(tap: Tap) {
+    TAP_HANDLER.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(tap);
+        }
+    });
+}
+
 /// 下一帧画完就整屏刷新（`REFRESH_*` 策略用）。
 ///
 /// 和 [`force_full_refresh`] 的区别：那个是"立刻发 ioctl"，刷的是**当前**

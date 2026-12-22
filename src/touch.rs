@@ -439,6 +439,12 @@ impl TouchInput {
                     position: self.logical_position(),
                     button: PointerEventButton::Left,
                 });
+                // 普通点击（不是滑动/长按）：交给应用层的全局点击回调
+                // （先让 Slint 处理完 clicked，再通知，状态已是最新的）。
+                crate::fire_tap(crate::Tap {
+                    x: self.press_x as i32,
+                    y: self.press_y as i32,
+                });
             }
         }
     }
