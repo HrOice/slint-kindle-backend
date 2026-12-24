@@ -196,7 +196,13 @@ impl Platform for KindlePlatform {
         // 触摸 fd 死掉（uinput 注入器退出、设备节点重建、驱动重绑定）后，
         // 隔一会儿重新打开一次——否则整个 app 会变成"能看不能点"，
         // 在用户眼里就是"卡住了"（实测踩到过两次）。
-        let mut touch_retry_at: Option<Instant> = None;
+        // 启动时没打开也要重试：injected `KINDLE_TOUCH_DEVICE` 可能已销毁，
+        // 或真机上触摸节点晚于进程出现（reopen 会忽略 env、找面板自己的设备）。
+        let mut touch_retry_at: Option<Instant> = if touch_alive {
+            None
+        } else {
+            Some(Instant::now() + TOUCH_REOPEN_AFTER)
+        };
         // 触摸 fd 可能在运行中消失（模拟器里的注入器退出）；置 false 后不再 poll 它。
 
 
