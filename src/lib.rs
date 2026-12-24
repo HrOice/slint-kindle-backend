@@ -233,6 +233,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static ACTIVITY_HANDLER: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 注册触摸活动回调：读到任何触摸事件（按下/移动/抬起）都会调用一次。
+///
+/// 锁屏时触摸被后端直接丢弃，不会触发；应用层用它给「无操作自动锁屏」
+/// 重新计时。
+pub fn set_activity_handler(f: impl Fn() + 'static) {
+    ACTIVITY_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+pub(crate) fn fire_activity() {
+    ACTIVITY_HANDLER.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f();
+        }
+    });
+}
+
 /// 注册长按回调（按住不动 500ms）。和 `set_swipe_handler` 一样在 `ui.run()`
 /// 之前、同一个线程上注册。
 pub fn set_long_press_handler(f: impl Fn(LongPress) + 'static) {

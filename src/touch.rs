@@ -320,7 +320,9 @@ impl TouchInput {
         // 主循环回来时 elapsed 已 >= 500ms，于是普通点击被误判成长按（发
         // PointerExited 取消 click）——真机上表现为「评论页点返回没反应」。
         // 现在读到抬指会把 pressed 清掉，长按自然不会误报。
+        let mut saw_event = false;
         while let Some(event) = self.read_event() {
+            saw_event = true;
             match (event.kind, event.code) {
                 (EVENT_ABSOLUTE_AXIS, TOUCH_SLOT) => {
                     self.active_slot = event.value;
@@ -348,6 +350,9 @@ impl TouchInput {
                 (EVENT_SYNC, SYNC_REPORT) => self.commit(window),
                 _ => {}
             }
+        }
+        if saw_event {
+            crate::fire_activity();
         }
         // 长按：手指还按着、没动过（没判成滑动）→ 按按住时长逐级报档
         // （500ms 字/词、1000ms 半句、1500ms 整句）。平台循环在按着时会带
