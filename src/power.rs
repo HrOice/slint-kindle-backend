@@ -24,11 +24,16 @@ pub(crate) fn find_wakealarm() -> std::io::Result<PathBuf> {
     ))
 }
 
+/// Clear any armed alarm (write `0` to wakealarm).
+pub(crate) fn clear_wakealarm(wakealarm: &Path) -> std::io::Result<()> {
+    std::fs::write(wakealarm, b"0\n")
+}
+
 /// Arm the RTC to fire `delay` from now.
 /// Writes `0` first to clear any existing alarm — without that, the kernel
 /// returns `EBUSY` if an alarm is already armed (powerd may have set one).
 pub(crate) fn arm_wakealarm(wakealarm: &Path, delay: Duration) -> std::io::Result<()> {
-    std::fs::write(wakealarm, b"0\n")?;
+    clear_wakealarm(wakealarm)?;
 
     let seconds = delay.as_secs().max(1);
     std::fs::write(wakealarm, format!("+{seconds}").as_bytes())

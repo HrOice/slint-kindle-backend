@@ -320,6 +320,12 @@ pub fn arm_wakealarm(secs: u64) -> std::io::Result<()> {
     power::arm_wakealarm(&path, Duration::from_secs(secs.max(1)))
 }
 
+/// 清除已设置的 RTC 唤醒闹钟（不打算 arm 时调用，免得旧闹钟把设备叫醒）。
+pub fn clear_wakealarm() -> std::io::Result<()> {
+    let path = power::find_wakealarm()?;
+    power::clear_wakealarm(&path)
+}
+
 /// 立刻把 SoC 挂起（写 `/sys/power/state` = `mem`）。**阻塞**直到被唤醒
 /// （电源键 / RTC alarm）。失败（比如模拟器没建模 suspend）只返回错误，
 /// 调用方可以继续跑。
