@@ -375,54 +375,31 @@ impl Platform for KindlePlatform {
                 }
                 let render_t0 = std::time::Instant::now();
                 let dirty = renderer.render(&mut rgb_buffer, width);
+                let slint_render_ms = render_t0.elapsed().as_secs_f64() * 1000.0;
                 if full_repaint {
                     renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
                 }
+                let pixels_t0 = std::time::Instant::now();
                 let origin = dirty.bounding_box_origin();
                 let size = dirty.bounding_box_size();
                 let (x0, y0) = (origin.x as usize, origin.y as usize);
                 let (w, h) = (size.width as usize, size.height as usize);
 
-                // 只把 PartialRenderer 真正重绘过的脏子矩形逐行写入 fb0。
-                // 不能按外接 bounding_box 整块拷 rgb_buffer：Slint 只画脏子矩形，
-                // 外接矩形内部的缝隙不会重画，整块拷会把旧像素盖回屏幕空白区。
+                // 单趟把脏子矩形转灰度、写 fb0 并统计灰占比：不再先整趟算一遍灰度，
+                // 也不重复乘加 RGB→灰度（LUT 查表取代每像素 3 次乘法）。
+                let mut r_lut = [0u32; 256];
+                let mut g_lut = [0u32; 256];
+                let mut b_lut = [0u32; 256];
+                for i in 0..256usize {
+                    r_lut[i] = 77 * i as u32;
+                    g_lut[i] = 150 * i as u32;
+                    b_lut[i] = 29 * i as u32;
+                }
+                let use_du = framebuffer::want_du(0.0);
+                let threshold = black_and_white || use_du;
                 let screen_h = frame_buffer.height as usize;
                 let mut mid_gray: usize = 0;
                 let mut dirty_area: usize = 0;
-                for (so, ss) in dirty.iter() {
-                    let sx0 = (so.x.max(0) as usize).min(width);
-                    let sy0 = (so.y.max(0) as usize).min(screen_h);
-                    let sx1 = (so.x.max(0) as usize + ss.width.max(0) as usize).min(width);
-                    let sy1 = (so.y.max(0) as usize + ss.height.max(0) as usize).min(screen_h);
-                    if sx1 <= sx0 || sy1 <= sy0 {
-                        continue;
-                    }
-                    dirty_area += (sx1 - sx0) * (sy1 - sy0);
-                    for y in sy0..sy1 {
-                        let start = y * width + sx0;
-                        for p in &rgb_buffer[start..start + (sx1 - sx0)] {
-                            let raw =
-                                ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
-                            let value = if raw >= 248 {
-                                255
-                            } else if raw <= 24 {
-                                0
-                            } else {
-                                raw
-                            };
-                            if (24..=232).contains(&value) {
-                                mid_gray += 1;
-                            }
-                        }
-                    }
-                }
-                let gray_ratio = if dirty_area > 0 {
-                    mid_gray as f32 / dirty_area as f32
-                } else {
-                    0.0
-                };
-                let use_du = framebuffer::want_du(gray_ratio);
-                let threshold = black_and_white || use_du;
                 let gray = &mut gray_buffer[..width];
                 for (so, ss) in dirty.iter() {
                     let sx0 = (so.x.max(0) as usize).min(width);
@@ -433,11 +410,15 @@ impl Platform for KindlePlatform {
                         continue;
                     }
                     let sw = sx1 - sx0;
+                    dirty_area += sw * (sy1 - sy0);
                     for y in sy0..sy1 {
                         let start = y * width + sx0;
-                        for (g, p) in gray[..sw].iter_mut().zip(rgb_buffer[start..start + sw].iter()) {
-                            let raw =
-                                ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
+                        let row = &mut gray[..sw];
+                        for (g, p) in row.iter_mut().zip(rgb_buffer[start..start + sw].iter()) {
+                            let raw = ((r_lut[p.r as usize]
+                                + g_lut[p.g as usize]
+                                + b_lut[p.b as usize])
+                                >> 8) as u8;
                             let value = if raw >= 248 {
                                 255
                             } else if raw <= 24 {
@@ -445,6 +426,9 @@ impl Platform for KindlePlatform {
                             } else {
                                 raw
                             };
+                            if (24..=232).contains(&value) {
+                                mid_gray += 1;
+                            }
                             *g = if threshold {
                                 if value < 128 { 0x00 } else { 0xff }
                             } else {
@@ -452,9 +436,14 @@ impl Platform for KindlePlatform {
                             };
                         }
 
-                        frame_buffer.write_line(y, sx0..sx1, &gray[..sw]);
+                        frame_buffer.write_line(y, sx0..sx1, row);
                     }
                 }
+                let gray_ratio = if dirty_area > 0 {
+                    mid_gray as f32 / dirty_area as f32
+                } else {
+                    0.0
+                };
 
                 // A rotation change rewrites every pixel so we refresh the whole panel
                 // so no ghost of the old orientation survives. 同理，"每 N 页整屏
@@ -462,14 +451,17 @@ impl Platform for KindlePlatform {
                 let full = crate::take_full_refresh_request();
                 if std::env::var_os("KINDLE_FB_DEBUG").is_some() {
                     eprintln!(
-                        "[{}] [fb] render#{} dirty=({},{} {}x{}) {} {:.0}ms",
+                        "[{}] [fb] render#{} dirty=({},{} {}x{}, 脏像素{}k) {} slint={:.0}ms 像素={:.0}ms 合计={:.0}ms",
                         hms_ms(),
                         FRAME.fetch_add(1, Ordering::Relaxed) + 1,
                         x0,
                         y0,
                         w,
                         h,
+                        dirty_area / 1000,
                         if full { "FULL(GC16)" } else { "partial" },
+                        slint_render_ms,
+                        pixels_t0.elapsed().as_secs_f64() * 1000.0,
                         render_t0.elapsed().as_secs_f64() * 1000.0
                     );
                 }
