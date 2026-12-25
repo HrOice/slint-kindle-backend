@@ -169,8 +169,7 @@ impl Platform for KindlePlatform {
         let width = frame_buffer.width as usize;
         let mut rgb_buffer = vec![Rgb8Pixel::default(); width * frame_buffer.height as usize];
         let mut gray_buffer = vec![0u8; width];
-        // 整块脏矩形的灰度（判定波形 + 阈值需要两遍处理）。
-        let mut gray_region_buffer = vec![0u8; width * frame_buffer.height as usize];
+
 
         let render_offset = launch_render_offset();
         let add_launch_offset = |app_rotation: u32| (app_rotation + render_offset) % 360;
@@ -369,67 +368,92 @@ impl Platform for KindlePlatform {
                     270 => RenderingRotation::Rotate270,
                     _ => RenderingRotation::NoRotation,
                 });
-                if rotation_changed || crate::take_full_repaint_request() {
-                    // 清空 partial renderer 缓存：下一帧按整窗重新绘制。
+                let full_repaint = rotation_changed || crate::take_full_repaint_request();
+                if full_repaint {
+                    // 清空 partial renderer 缓存：本帧按整窗重新绘制，渲染完再切回增量。
                     renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
-                    renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
                 }
                 let render_t0 = std::time::Instant::now();
                 let dirty = renderer.render(&mut rgb_buffer, width);
+                if full_repaint {
+                    renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                }
                 let origin = dirty.bounding_box_origin();
                 let size = dirty.bounding_box_size();
                 let (x0, y0) = (origin.x as usize, origin.y as usize);
                 let (w, h) = (size.width as usize, size.height as usize);
 
-                // 先把这块脏矩形转成灰度（顺便统计"中间灰"占比），**然后**才决定
-                // 波形 —— 默认保留灰阶（GL16 16 级波形）让文字抗锯齿显示更平滑；
-                // 只有显式 DU / black_and_white 才阈值成纯黑/纯白（见 `want_du`）。
-                let gray_region = &mut gray_region_buffer[..w * h];
+                // 只把 PartialRenderer 真正重绘过的脏子矩形逐行写入 fb0。
+                // 不能按外接 bounding_box 整块拷 rgb_buffer：Slint 只画脏子矩形，
+                // 外接矩形内部的缝隙不会重画，整块拷会把旧像素盖回屏幕空白区。
+                let screen_h = frame_buffer.height as usize;
                 let mut mid_gray: usize = 0;
-                for row in 0..h {
-                    let start = (y0 + row) * width + x0;
-                    let rgb = &rgb_buffer[start..start + w];
-                    let dst = &mut gray_region[row * w..(row + 1) * w];
-                    for (g, p) in dst.iter_mut().zip(rgb.iter()) {
-                        let raw =
-                            ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
-                        // 白点/黑点校正：Theme 的纸色是 #fcfcfa（luma 251）、墨色是
-                        // #161616（luma 22）。16 级波形下 251 会变成浅灰底，看起来
-                        // 整页发灰；把接近纸白/墨黑的两端钳到 255/0，中间灰阶（字形
-                        // 抗锯齿）原样保留，文字既平滑又不会灰底。
-                        let value = if raw >= 248 {
-                            255
-                        } else if raw <= 24 {
-                            0
-                        } else {
-                            raw
-                        };
-                        if (24..=232).contains(&value) {
-                            mid_gray += 1;
+                let mut dirty_area: usize = 0;
+                for (so, ss) in dirty.iter() {
+                    let sx0 = (so.x.max(0) as usize).min(width);
+                    let sy0 = (so.y.max(0) as usize).min(screen_h);
+                    let sx1 = (so.x.max(0) as usize + ss.width.max(0) as usize).min(width);
+                    let sy1 = (so.y.max(0) as usize + ss.height.max(0) as usize).min(screen_h);
+                    if sx1 <= sx0 || sy1 <= sy0 {
+                        continue;
+                    }
+                    dirty_area += (sx1 - sx0) * (sy1 - sy0);
+                    for y in sy0..sy1 {
+                        let start = y * width + sx0;
+                        for p in &rgb_buffer[start..start + (sx1 - sx0)] {
+                            let raw =
+                                ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
+                            let value = if raw >= 248 {
+                                255
+                            } else if raw <= 24 {
+                                0
+                            } else {
+                                raw
+                            };
+                            if (24..=232).contains(&value) {
+                                mid_gray += 1;
+                            }
                         }
-                        *g = value;
                     }
                 }
-                let gray_ratio = if w * h > 0 {
-                    mid_gray as f32 / (w * h) as f32
+                let gray_ratio = if dirty_area > 0 {
+                    mid_gray as f32 / dirty_area as f32
                 } else {
                     0.0
                 };
                 let use_du = framebuffer::want_du(gray_ratio);
-                // 2 级波形（DU）要求纯黑/纯白像素：自己做阈值（和 black_and_white
-                // 模式同一个阈值 128），这样字的中锋和笔画不会被灰边"吃掉"。
                 let threshold = black_and_white || use_du;
-                let gray = &mut gray_buffer[..w];
-                for row in 0..h {
-                    let src = &gray_region[row * w..(row + 1) * w];
-                    for (g, &value) in gray.iter_mut().zip(src.iter()) {
-                        *g = if threshold {
-                            if value < 128 { 0x00 } else { 0xff }
-                        } else {
-                            value
-                        };
+                let gray = &mut gray_buffer[..width];
+                for (so, ss) in dirty.iter() {
+                    let sx0 = (so.x.max(0) as usize).min(width);
+                    let sy0 = (so.y.max(0) as usize).min(screen_h);
+                    let sx1 = (so.x.max(0) as usize + ss.width.max(0) as usize).min(width);
+                    let sy1 = (so.y.max(0) as usize + ss.height.max(0) as usize).min(screen_h);
+                    if sx1 <= sx0 || sy1 <= sy0 {
+                        continue;
                     }
-                    frame_buffer.write_line(y0 + row, x0..x0 + w, gray);
+                    let sw = sx1 - sx0;
+                    for y in sy0..sy1 {
+                        let start = y * width + sx0;
+                        for (g, p) in gray[..sw].iter_mut().zip(rgb_buffer[start..start + sw].iter()) {
+                            let raw =
+                                ((77 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as u8;
+                            let value = if raw >= 248 {
+                                255
+                            } else if raw <= 24 {
+                                0
+                            } else {
+                                raw
+                            };
+                            *g = if threshold {
+                                if value < 128 { 0x00 } else { 0xff }
+                            } else {
+                                value
+                            };
+                        }
+
+                        frame_buffer.write_line(y, sx0..sx1, &gray[..sw]);
+                    }
                 }
 
                 // A rotation change rewrites every pixel so we refresh the whole panel
